@@ -1,3 +1,6 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
+use super::{FrontArena, FrontRef, PackedFront};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParetoValue {
     pub progress: u16,
@@ -61,6 +64,24 @@ impl ParetoFrontBuilder {
         std::mem::swap(&mut self.result, &mut self.merge_buffer);
         let slice_b_begin = self.merge_buffer.len();
         self.merge_buffer.extend(values);
+        let (slice_a, mut slice_b) = self.merge_buffer.split_at_mut(slice_b_begin);
+        slice_b = trim(slice_b, self.cutoff);
+        merge(slice_a, slice_b, &mut self.result);
+        self.merge_buffer.clear();
+    }
+
+    /// Same as `push_slice`, but takes the values from a Pareto front stored in `arena`,
+    /// each saturating-added with `offset`.
+    pub fn push_front(&mut self, arena: &FrontArena, front: FrontRef, offset: ParetoValue) {
+        self.push_packed(arena.get(front), offset);
+    }
+
+    /// Same as `push_slice`, but takes the values from an encoded Pareto front,
+    /// each saturating-added with `offset`.
+    pub fn push_packed(&mut self, front: PackedFront<'_>, offset: ParetoValue) {
+        std::mem::swap(&mut self.result, &mut self.merge_buffer);
+        let slice_b_begin = self.merge_buffer.len();
+        front.extend_with_offset(offset, &mut self.merge_buffer);
         let (slice_a, mut slice_b) = self.merge_buffer.split_at_mut(slice_b_begin);
         slice_b = trim(slice_b, self.cutoff);
         merge(slice_a, slice_b, &mut self.result);

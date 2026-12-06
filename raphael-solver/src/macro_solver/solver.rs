@@ -1,4 +1,5 @@
-use bump_scope::BumpPool;
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
+use crate::utils::FrontArena;
 use raphael_sim::*;
 use rayon::prelude::*;
 
@@ -6,6 +7,7 @@ use super::search_queue::{SearchQueueStats, SearchScore};
 use crate::actions::{ActionCombo, FULL_SEARCH_ACTIONS, use_action_combo};
 use crate::finish_solver::FinishSolverStats;
 use crate::macro_solver::search_queue::{Batch, Candidate, SearchQueue};
+use crate::utils::relax::MemoryOptions;
 use crate::quality_upper_bound_solver::{
     QualityUbSolverShard, QualityUbSolverStats, QualityUbStates,
 };
@@ -45,6 +47,18 @@ pub struct MacroSolverStats {
     pub finish_solver_stats: FinishSolverStats,
     pub quality_ub_stats: QualityUbSolverStats,
     pub step_lb_stats: StepLbSolverStats,
+    pub memory_stats: MemoryStats,
+}
+
+/// Memory gauge readings (see `MemoryOptions::memory_gauge`) at the end of each phase.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MemoryStats {
+    /// Phase in which compression was switched on: 0 = never, 1 = QualityUb precompute,
+    /// 2 = StepLb precompute, 3 = search (or from the start: 1).
+    pub compression_phase: u8,
+    pub after_quality_ub: usize,
+    pub after_step_lb: usize,
+    pub after_search: usize,
 }
 
 pub struct MacroSolver<'a> {
@@ -54,6 +68,7 @@ pub struct MacroSolver<'a> {
     finish_solver: FinishSolver,
     interrupt_signal: AtomicFlag,
     last_solve_runtime_stats: MacroSolverStats,
+    memory_options: MemoryOptions,
 }
 
 impl<'a> MacroSolver<'a> {
@@ -70,7 +85,12 @@ impl<'a> MacroSolver<'a> {
             finish_solver: FinishSolver::new(settings),
             interrupt_signal,
             last_solve_runtime_stats: MacroSolverStats::default(),
+            memory_options: MemoryOptions::default(),
         }
+    }
+
+    pub fn set_memory_options(&mut self, memory_options: MemoryOptions) {
+        self.memory_options = memory_options;
     }
 
     pub fn solve(&mut self) -> Result<Vec<Action>, SolverException> {
@@ -80,7 +100,14 @@ impl<'a> MacroSolver<'a> {
         );
 
         self.last_solve_runtime_stats = MacroSolverStats::default();
-        let allocator = BumpPool::default();
+        let allocator = FrontArena::with_options(self.memory_options);
+        let mut memory_stats = MemoryStats::default();
+        let record_phase = |phase: u8, stats: &mut MemoryStats| {
+            if stats.compression_phase == 0 && allocator.check_memory() {
+                stats.compression_phase = phase;
+            }
+            allocator.memory_usage()
+        };
         let mut quality_ub_solver =
             QualityUbSolver::new(self.settings, self.interrupt_signal.clone(), &allocator);
         let mut step_lb_solver =
@@ -101,6 +128,7 @@ impl<'a> MacroSolver<'a> {
         let timer = ScopedTimer::new("Quality UB Solver");
         quality_ub_solver.precompute()?;
         drop(timer);
+        memory_stats.after_quality_ub = record_phase(1, &mut memory_stats);
 
         // The StepLbSolver is only queried when a state has the potential to reach max_quality.
         // If the quality upper-bound of the initial state is less than max_quality, then no
@@ -109,16 +137,40 @@ impl<'a> MacroSolver<'a> {
         let initial_state_quality_ub =
             quality_ub_solver_shard.quality_upper_bound(initial_state)?;
         quality_ub_solver.extend_solved_states(quality_ub_solver_shard.solved_states());
+        // The QualityUb fronts are not modified anymore (the search stores new ones elsewhere), so
+        // they can be compacted if memory gets short later on.
+        let quality_ub_chunks = allocator.seal();
+        let mut quality_ub_compacted = false;
         if initial_state_quality_ub >= self.settings.max_quality() {
+            // The StepLb tables and the search usually need about 1.5x the memory used so far
+            // (Cosmic Exploration recipes with a reachable target: 1.7-2.6x). If that would exceed the
+            // budget, compress from the start of the StepLb precompute and compact the QualityUb fronts,
+            // whose chunks are then reused by the StepLb fronts.
+            allocator.check_memory_with(allocator.memory_usage() * 3 / 2);
+            if allocator.compressing() {
+                quality_ub_solver.compact_stored_fronts(&quality_ub_chunks);
+                quality_ub_compacted = true;
+            }
             let _timer = ScopedTimer::new("Step LB Solver");
             step_lb_solver.precompute()?;
+        }
+        memory_stats.after_step_lb = record_phase(2, &mut memory_stats);
+        if allocator.compressing() && !quality_ub_compacted {
+            quality_ub_solver.compact_stored_fronts(&quality_ub_chunks);
         }
 
         let timer = ScopedTimer::new("Search");
         let actions = self
-            .do_solve(&mut quality_ub_solver, &mut step_lb_solver, initial_state)?
+            .do_solve(
+                &mut quality_ub_solver,
+                &mut step_lb_solver,
+                initial_state,
+                &allocator,
+            )?
             .actions();
         drop(timer);
+        memory_stats.after_search = record_phase(3, &mut memory_stats);
+        self.last_solve_runtime_stats.memory_stats = memory_stats;
 
         log::debug!("{:?}", self.runtime_stats());
 
@@ -130,8 +182,10 @@ impl<'a> MacroSolver<'a> {
         quality_ub_solver: &mut QualityUbSolver<'alloc>,
         step_lb_solver: &mut StepLbSolver<'alloc>,
         state: SimulationState,
+        allocator: &FrontArena,
     ) -> Result<Solution, SolverException> {
-        let mut search_queue = SearchQueue::new(self.settings, state);
+        let partial_expansion = self.memory_options.partial_expansion;
+        let mut search_queue = SearchQueue::new(self.settings, state, partial_expansion);
         let mut solution: Option<Solution> = None;
         let mut min_accepted_score = SearchScore::MIN;
 
@@ -152,6 +206,7 @@ impl<'a> MacroSolver<'a> {
                 step_lb_solver_shard: step_lb_solver.create_shard(),
                 search_queue: &search_queue,
                 min_accepted_score,
+                partial_expansion,
                 candidate_states: Vec::new(),
                 best_intermediate_solution: None,
             };
@@ -162,8 +217,14 @@ impl<'a> MacroSolver<'a> {
                 .par_chunks(chunk_len)
                 .map(|chunk| {
                     let mut worker_data = create_worker_data();
-                    for &(state, backtrack_id) in chunk {
-                        worker_data.process_state(state, score, backtrack_id)?;
+                    for node in chunk {
+                        worker_data.process_state(
+                            node.state,
+                            node.parent_score,
+                            score,
+                            node.deferred,
+                            node.backtrack_id,
+                        )?;
                     }
                     Ok(worker_data)
                 })
@@ -211,6 +272,8 @@ impl<'a> MacroSolver<'a> {
             }
 
             (self.progress_callback)(search_queue.runtime_stats().processed_nodes);
+            // Switch on compression for fronts stored from now on if memory is getting short.
+            allocator.check_memory();
         }
 
         self.last_solve_runtime_stats = MacroSolverStats {
@@ -218,6 +281,7 @@ impl<'a> MacroSolver<'a> {
             finish_solver_stats: self.finish_solver.runtime_stats(),
             quality_ub_stats: quality_ub_solver.runtime_stats(),
             step_lb_stats: step_lb_solver.runtime_stats(),
+            memory_stats: MemoryStats::default(),
         };
 
         if let Some(solution) = &solution
@@ -235,9 +299,9 @@ impl<'a> MacroSolver<'a> {
     }
 }
 
-struct WorkerResult<'alloc> {
-    quality_ub_states: QualityUbStates<'alloc>,
-    step_lb_states: StepLbStates<'alloc>,
+struct WorkerResult {
+    quality_ub_states: QualityUbStates,
+    step_lb_states: StepLbStates,
     min_accepted_score: SearchScore,
     candidate_states: Vec<Candidate>,
     best_intermediate_solution: Option<Solution>,
@@ -250,12 +314,13 @@ struct WorkerData<'main, 'alloc> {
     step_lb_solver_shard: StepLbSolverShard<'main, 'alloc>,
     search_queue: &'main SearchQueue,
     min_accepted_score: SearchScore,
+    partial_expansion: bool,
     candidate_states: Vec<Candidate>,
     best_intermediate_solution: Option<Solution>,
 }
 
 impl<'main, 'alloc> WorkerData<'main, 'alloc> {
-    fn finalize(mut self) -> WorkerResult<'alloc> {
+    fn finalize(mut self) -> WorkerResult {
         self.candidate_states
             .sort_by_key(|candidate| candidate.score);
         WorkerResult {
@@ -298,12 +363,22 @@ impl<'main, 'alloc> WorkerData<'main, 'alloc> {
         Ok(())
     }
 
+    /// Expands a node. `score` is the score of the node itself, `threshold` the score of the
+    /// batch it was popped from (lower than `score` if the node is a deferred copy).
+    /// With partial expansion, only children in the threshold's score group (or better, on the first
+    /// expansion) are inserted, the others are represented by one deferred copy of the node.
     fn process_state(
         &mut self,
         state: SimulationState,
         score: SearchScore,
+        threshold: SearchScore,
+        deferred: bool,
         backtrack_id: usize,
     ) -> Result<(), SolverException> {
+        let partial_expansion = self.partial_expansion;
+        let threshold_group = score_group(threshold);
+        // Best child score below the threshold group (children that are not inserted now).
+        let mut best_deferred: Option<SearchScore> = None;
         for action in FULL_SEARCH_ACTIONS {
             if let Ok(state) = use_action_combo(self.settings, state, action) {
                 if !state.is_final(&self.settings.simulator_settings) {
@@ -353,8 +428,18 @@ impl<'main, 'alloc> WorkerData<'main, 'alloc> {
                         current_steps: score.current_steps + action.steps(),
                         current_duration: score.current_duration + action.duration(),
                     };
-                    self.add_candidate_state(state, child_score, action, backtrack_id)?;
-                } else if state.progress >= self.settings.max_progress() {
+                    let child_group = score_group(child_score);
+                    if !partial_expansion
+                        || child_group == threshold_group
+                        || (!deferred && child_group > threshold_group)
+                        // Intermediate solutions are never queued, record them right away.
+                        || state.progress >= self.settings.max_progress()
+                    {
+                        self.add_candidate_state(state, child_score, action, backtrack_id)?;
+                    } else if child_group < threshold_group {
+                        best_deferred = std::cmp::max(best_deferred, Some(child_score));
+                    }
+                } else if state.progress >= self.settings.max_progress() && !deferred {
                     let solution_score = SearchScore {
                         quality_upper_bound: std::cmp::min(
                             state.quality,
@@ -370,6 +455,21 @@ impl<'main, 'alloc> WorkerData<'main, 'alloc> {
                 }
             }
         }
+        if let Some(deferred_score) = best_deferred
+            && deferred_score >= self.min_accepted_score
+        {
+            self.candidate_states.push(Candidate::try_new(
+                deferred_score,
+                ActionCombo::None,
+                backtrack_id,
+            )?);
+        }
         Ok(())
     }
+}
+
+/// Partial expansion group of a score: children in the same group as the expanded node are
+/// inserted together, so that a node is expanded again at most once per (quality, steps) group.
+fn score_group(score: SearchScore) -> u32 {
+    (u32::from(score.quality_upper_bound) << 8) | u32::from(!score.steps_lower_bound)
 }

@@ -1,3 +1,4 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 use std::collections::{BTreeSet, hash_map::Entry};
 use std::sync::Mutex;
 
@@ -121,8 +122,20 @@ impl CandidateRun {
 #[derive(Debug)]
 pub struct Batch {
     pub score: SearchScore,
-    pub nodes: Vec<(SimulationState, usize)>,
+    pub nodes: Vec<BatchNode>,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct BatchNode {
+    pub state: SimulationState,
+    pub backtrack_id: usize,
+    /// Score of the node when it was first inserted (equal to the batch score unless deferred).
+    pub parent_score: SearchScore,
+    /// The node was already expanded before (partial expansion), only its children in the
+    /// batch's score group must be added.
+    pub deferred: bool,
+}
+
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchQueueStats {
@@ -136,18 +149,28 @@ pub struct SearchQueue {
     batch_ordering: BTreeSet<SearchScore>,
     batches: FxHashMap<SearchScore, Mutex<Vec<SearchNode>>>,
     visited_nodes: Vec<SearchNode>,
+    /// Score of each visited node (only tracked when partial expansion is enabled).
+    visited_scores: Vec<SearchScore>,
+    track_scores: bool,
     num_inserted_nodes: usize,
     initial_state: SimulationState,
 }
 
 impl SearchQueue {
-    pub fn new(settings: SolverSettings, initial_state: SimulationState) -> Self {
+    /// `partial_expansion`: see `WorkerData::process_state`; the queue then tracks node scores.
+    pub fn new(
+        settings: SolverSettings,
+        initial_state: SimulationState,
+        partial_expansion: bool,
+    ) -> Self {
         let mut search_queue = Self {
             settings,
             pareto_front: ParetoFront::default(),
             batch_ordering: BTreeSet::default(),
             batches: FxHashMap::default(),
             visited_nodes: Vec::new(),
+            visited_scores: Vec::new(),
+            track_scores: partial_expansion,
             num_inserted_nodes: 0,
             initial_state,
         };
@@ -192,7 +215,7 @@ impl SearchQueue {
                     vacant_entry.insert(Mutex::default())
                 }
             };
-            batch.get_mut().unwrap().reserve(num_nodes);
+            batch.get_mut().unwrap().reserve_exact(num_nodes);
             self.num_inserted_nodes += num_nodes;
         }
         // Every group writes to a different batch so we can copy batches in parallel.
@@ -231,8 +254,11 @@ impl SearchQueue {
             return Ok(None);
         };
         let batch = batch.into_inner().unwrap();
+        // A node with `ActionCombo::None` that is not the root is a deferred (partially expanded)
+        // node that refers to an already visited node, which must be expanded again.
+        let has_visited_nodes = !self.visited_nodes.is_empty();
         // Replay actions from the initial state to get the current state.
-        let expanded_nodes: Vec<(SearchNode, SimulationState)> = batch
+        let (deferred_nodes, expanded_nodes): (Vec<_>, Vec<_>) = batch
             .into_par_iter()
             .map(|search_node| {
                 let mut state = self.initial_state;
@@ -243,7 +269,9 @@ impl SearchQueue {
                 state = use_action_combo(&self.settings, state, search_node.action()).unwrap();
                 (search_node, state)
             })
-            .collect();
+            .partition(|(search_node, _)| {
+                has_visited_nodes && search_node.action() == ActionCombo::None
+            });
         // Filter out Pareto-dominated nodes.
         let non_dominated_nodes = self
             .pareto_front
@@ -251,16 +279,32 @@ impl SearchQueue {
             .collect::<Vec<_>>();
         // Push and return the remaining nodes.
         let first_idx = self.visited_nodes.len();
-        let nodes = non_dominated_nodes
-            .iter()
-            .enumerate()
-            .map(|(offset, expanded_node)| (expanded_node.1, first_idx + offset))
-            .collect();
+        let mut nodes: Vec<BatchNode> = Vec::with_capacity(non_dominated_nodes.len() + deferred_nodes.len());
+        nodes.extend(
+            non_dominated_nodes
+                .iter()
+                .enumerate()
+                .map(|(offset, expanded_node)| BatchNode {
+                    state: expanded_node.1,
+                    backtrack_id: first_idx + offset,
+                    parent_score: score,
+                    deferred: false,
+                }),
+        );
         self.visited_nodes.extend(
             non_dominated_nodes
                 .into_iter()
                 .map(|expanded_node| expanded_node.0),
         );
+        if self.track_scores {
+            self.visited_scores.resize(self.visited_nodes.len(), score);
+        }
+        nodes.extend(deferred_nodes.into_iter().map(|(search_node, state)| BatchNode {
+            state,
+            backtrack_id: search_node.parent_idx(),
+            parent_score: self.visited_scores[search_node.parent_idx()],
+            deferred: true,
+        }));
         Ok(Some(Batch { score, nodes }))
     }
 

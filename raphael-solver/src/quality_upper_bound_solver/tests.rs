@@ -1,4 +1,5 @@
-use bump_scope::BumpPool;
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
+use crate::utils::FrontArena;
 use raphael_sim::*;
 
 use crate::{
@@ -13,7 +14,7 @@ use super::QualityUbSolver;
 /// It is consistent if the step-lb of a parent state is never greater than the step-lb of a child state.
 /// It is admissible if the quality-ub of a state is never less than the quality of a reachable final state.
 fn check_consistency(solver_settings: SolverSettings) {
-    let allocator = BumpPool::default();
+    let allocator = FrontArena::new();
     let mut solver = QualityUbSolver::new(solver_settings, Default::default(), &allocator);
     solver.precompute().unwrap();
     let mut solver_shard = solver.create_shard();

@@ -1,3 +1,4 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 use crate::{
     SolverSettings,
     actions::{ActionCombo, use_action_combo},
@@ -9,6 +10,8 @@ use raphael_sim::*;
 const MAX_DURABILITY: u16 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+// Packed to 12 bytes (instead of 16) to reduce the size of hash map entries.
+#[repr(packed(4))]
 pub struct ReducedState {
     pub cp: u16,
     pub compressed_unreliable_quality: u8,

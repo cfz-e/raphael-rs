@@ -1,3 +1,4 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 mod actions;
 
 mod finish_solver;
@@ -10,10 +11,11 @@ mod step_lower_bound_solver;
 use step_lower_bound_solver::StepLbSolver;
 
 mod macro_solver;
-pub use macro_solver::MacroSolver;
+pub use macro_solver::{MacroSolver, MacroSolverStats, MemoryStats};
 
 mod utils;
 pub use utils::AtomicFlag;
+pub use utils::relax::{MemoryOptions, Quantization, RelaxParams};
 
 #[cfg(test)]
 pub mod test_utils;

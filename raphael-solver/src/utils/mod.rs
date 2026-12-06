@@ -1,7 +1,11 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 mod atomic_flag;
+mod packed_front;
 mod pareto_front_builder;
+pub mod relax;
 
 pub use atomic_flag::AtomicFlag;
+pub use packed_front::{FrontArena, FrontArenaWriter, FrontRef, PackedBuffer, PackedFront};
 pub use pareto_front_builder::{ParetoFrontBuilder, ParetoValue};
 use raphael_sim::*;
 

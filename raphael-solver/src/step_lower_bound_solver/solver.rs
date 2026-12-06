@@ -1,21 +1,25 @@
-use std::num::{NonZero, NonZeroU8};
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
+use std::num::{NonZero, NonZeroU8, NonZeroU32};
 
 use crate::{
     SolverException, SolverSettings,
     actions::{FULL_SEARCH_ACTIONS, use_action_combo},
     macros::internal_error,
-    utils::{self, ParetoFrontBuilder, ParetoValue, compute_iq_quality_lut},
+    utils::{
+        self, FrontArena, FrontArenaWriter, FrontRef, PackedBuffer, PackedFront,
+        ParetoFrontBuilder, ParetoValue, compute_iq_quality_lut,
+        relax::{Quantization, RelaxParams, relax_front},
+    },
 };
 
-use bump_scope::{BumpPool, BumpPoolGuard};
 use raphael_sim::*;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::state::ReducedState;
+use super::table::{StateTable, StepLbTable};
 
-pub type ParetoFront = nunny::Slice<ParetoValue>;
-pub type SolvedStates<'alloc> = FxHashMap<ReducedState, &'alloc ParetoFront>;
+pub type SolvedStates = FxHashMap<ReducedState, FrontRef>;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct StepLbSolverStats {
@@ -26,23 +30,35 @@ pub struct StepLbSolverStats {
 
 #[derive(Clone)]
 struct StepLbSolverContext<'alloc> {
-    allocator: &'alloc BumpPool,
+    allocator: &'alloc FrontArena,
     settings: SolverSettings,
     interrupt_signal: utils::AtomicFlag,
     iq_quality_lut: [u16; 11],
     largest_progress_increase: u16,
+    relax: RelaxParams,
+}
+
+impl StepLbSolverContext<'_> {
+    /// Quantization of stored fronts (only while compression is active, see `MemoryOptions`).
+    fn step_quant(&self) -> Quantization {
+        if self.allocator.compressing() {
+            self.relax.step_quant
+        } else {
+            Quantization::NONE
+        }
+    }
 }
 
 pub struct StepLbSolver<'alloc> {
     context: StepLbSolverContext<'alloc>,
-    solved_states: SolvedStates<'alloc>,
+    solved_states: StepLbTable,
     num_states_solved_on_shards: usize,
 }
 
 pub struct StepLbSolverShard<'main, 'alloc> {
     context: &'main StepLbSolverContext<'alloc>,
-    shared_states: &'main SolvedStates<'alloc>,
-    local_states: SolvedStates<'alloc>,
+    shared_states: &'main StepLbTable,
+    local_states: SolvedStates,
     pf_builder: ParetoFrontBuilder,
 }
 
@@ -50,7 +66,7 @@ impl<'alloc> StepLbSolver<'alloc> {
     pub fn new(
         mut settings: SolverSettings,
         interrupt_signal: utils::AtomicFlag,
-        allocator: &'alloc BumpPool,
+        allocator: &'alloc FrontArena,
     ) -> Self {
         let iq_quality_lut = compute_iq_quality_lut(&settings);
         settings.simulator_settings.adversarial = false;
@@ -64,8 +80,9 @@ impl<'alloc> StepLbSolver<'alloc> {
                 largest_progress_increase: utils::maximum_muscle_memory_utilization(
                     &settings.simulator_settings,
                 ),
+                relax: allocator.options().relax,
             },
-            solved_states: SolvedStates::default(),
+            solved_states: StepLbTable::default(),
             num_states_solved_on_shards: 0,
         }
     }
@@ -79,9 +96,11 @@ impl<'alloc> StepLbSolver<'alloc> {
         }
     }
 
-    pub fn extend_solved_states(&mut self, new_solved_states: SolvedStates<'alloc>) {
+    pub fn extend_solved_states(&mut self, new_solved_states: SolvedStates) {
         let len_before = self.solved_states.len();
-        self.solved_states.extend(new_solved_states);
+        for (state, front) in new_solved_states {
+            self.solved_states.insert(state, front);
+        }
         let len_after = self.solved_states.len();
         self.num_states_solved_on_shards += len_after - len_before;
     }
@@ -89,6 +108,11 @@ impl<'alloc> StepLbSolver<'alloc> {
     pub fn precompute(&mut self) -> Result<(), SolverException> {
         let initial_state = SimulationState::new(&self.context.settings.simulator_settings);
         self.step_lower_bound(initial_state, 0)?;
+        log::debug!(
+            "StepLbSolver::precompute: {:?}, arena: {} MiB",
+            self.runtime_stats(),
+            self.context.allocator.capacity_bytes() >> 20
+        );
         Ok(())
     }
 
@@ -132,13 +156,16 @@ impl<'alloc> StepLbSolver<'alloc> {
             state.effects.set_muscle_memory(0);
         }
         let reduced_state = ReducedState::from_state(state, step_budget);
-        let pareto_front = if let Some(solution) = self.solved_states.get(&reduced_state).copied() {
+        let pareto_front = if let Some(solution) = self.solved_states.get(&reduced_state) {
             solution
         } else {
             solve_state_parallel(reduced_state, &self.context, &mut self.solved_states)?
         };
-        let idx = pareto_front.partition_point(|value| value.progress < required_progress);
-        let quality_ub = pareto_front.get(idx).map(|v| state.quality + v.quality);
+        let quality_ub = self
+            .context
+            .allocator
+            .find_progress(pareto_front, required_progress)
+            .map(|v| state.quality + v.quality);
         Ok(quality_ub)
     }
 
@@ -146,13 +173,17 @@ impl<'alloc> StepLbSolver<'alloc> {
         StepLbSolverStats {
             states_on_main: self.solved_states.len() - self.num_states_solved_on_shards,
             states_on_shards: self.num_states_solved_on_shards,
-            values: self.solved_states.values().map(|value| value.len()).sum(),
+            values: self
+                .solved_states
+                .values()
+                .map(|value| self.context.allocator.len(value))
+                .sum(),
         }
     }
 }
 
 impl<'main, 'alloc> StepLbSolverShard<'main, 'alloc> {
-    pub fn solved_states(self) -> SolvedStates<'alloc> {
+    pub fn solved_states(self) -> SolvedStates {
         self.local_states
     }
 
@@ -196,7 +227,7 @@ impl<'main, 'alloc> StepLbSolverShard<'main, 'alloc> {
             state.effects.set_muscle_memory(0);
         }
         let reduced_state = ReducedState::from_state(state, step_budget);
-        let pareto_front = if let Some(solution) = self.shared_states.get(&reduced_state).copied() {
+        let pareto_front = if let Some(solution) = self.shared_states.get(&reduced_state) {
             solution
         } else if let Some(solution) = self.local_states.get(&reduced_state).copied() {
             solution
@@ -209,9 +240,10 @@ impl<'main, 'alloc> StepLbSolverShard<'main, 'alloc> {
                 &mut self.pf_builder,
             )?
         };
-        let idx = pareto_front.partition_point(|value| value.progress < required_progress);
-        let quality_ub = pareto_front
-            .get(idx)
+        let quality_ub = self
+            .context
+            .allocator
+            .find_progress(pareto_front, required_progress)
             .map(|value| state.quality.saturating_add(value.quality));
         Ok(quality_ub)
     }
@@ -275,11 +307,12 @@ impl ShardedStateSet {
     }
 }
 
+/// Returns the unsolved states grouped by steps budget, in ascending steps-budget order.
 fn discover_unsolved_states_parallel(
     seed_state: ReducedState,
     settings: &SolverSettings,
     has_solution: impl Fn(ReducedState) -> bool + Sync,
-) -> Vec<ReducedState> {
+) -> Vec<Vec<ReducedState>> {
     let max_budget = usize::from(seed_state.steps_budget.get());
     let mut pending: Vec<Vec<ReducedState>> = vec![Vec::new(); max_budget + 1];
     let mut layers: Vec<Vec<ReducedState>> = Vec::new();
@@ -319,19 +352,187 @@ fn discover_unsolved_states_parallel(
         for child in children {
             pending[usize::from(child.steps_budget.get())].push(child);
         }
+        layer.shrink_to_fit();
         layers.push(layer);
     }
-    layers.into_iter().rev().flatten().collect()
+    layers.reverse();
+    layers
 }
 
-fn construct_solution<'alloc>(
+/// Exact fronts of the most recently solved step budgets, kept while a solve call is running so that
+/// relaxation errors of stored fronts do not accumulate from child to parent.
+///
+/// While a front is in the window, its memoization table entry holds a tagged handle
+/// (bit 31 set, see `tag`) that points into the window instead of the arena.
+/// When a budget leaves the window, its fronts are relaxed, stored in the arena and the entries updated.
+/// All budgets are flushed before a solve call returns, so tagged handles are never visible outside.
+#[derive(Default)]
+struct StepExactWindow {
+    /// At most `DEPTH + 1` consecutive budgets, oldest first.
+    levels: std::collections::VecDeque<StepExactLevel>,
+}
+
+struct StepExactLevel {
+    budget: u8,
+    fronts: PackedBuffer,
+    states: Vec<ReducedState>,
+}
+
+const TAG_BIT: u32 = 1 << 31;
+const TAG_SLOT_SHIFT: u32 = 29;
+const TAG_OFFSET_MASK: u32 = (1 << TAG_SLOT_SHIFT) - 1;
+
+impl StepExactWindow {
+    /// Child states have a step budget at most this much lower than their parent.
+    const DEPTH: u8 = 3;
+
+    fn tag(budget: u8, offset: u32) -> FrontRef {
+        assert!(offset <= TAG_OFFSET_MASK, "StepExactWindow level too large");
+        let slot = u32::from(budget % (Self::DEPTH + 1));
+        FrontRef::from_raw(NonZeroU32::new(TAG_BIT | (slot << TAG_SLOT_SHIFT) | offset).unwrap())
+    }
+
+    /// Resolves a handle from the memoization table.
+    fn resolve<'a>(&'a self, arena: &'a FrontArena, front: FrontRef) -> PackedFront<'a> {
+        let raw = front.to_raw().get();
+        if raw & TAG_BIT == 0 {
+            return arena.get(front);
+        }
+        let slot = ((raw & !TAG_BIT) >> TAG_SLOT_SHIFT) as u8;
+        let level = self
+            .levels
+            .iter()
+            .find(|level| level.budget % (Self::DEPTH + 1) == slot)
+            .expect("tagged handle without window level");
+        level.fronts.get(raw & TAG_OFFSET_MASK)
+    }
+
+    /// Starts the given budget (budgets must be non-decreasing).
+    /// Levels that are no longer needed are relaxed and written to `allocator` / `solved_states`.
+    fn begin_budget(
+        &mut self,
+        budget: u8,
+        context: &StepLbSolverContext,
+        allocator: &mut FrontArenaWriter,
+        solved_states: &mut impl StateTable,
+    ) -> Result<(), SolverException> {
+        while let Some(oldest) = self.levels.front()
+            && oldest.budget + Self::DEPTH < budget
+        {
+            let level = self.levels.pop_front().unwrap();
+            Self::flush_level(level, context, allocator, solved_states)?;
+        }
+        if self.levels.back().is_none_or(|level| level.budget != budget) {
+            self.levels.push_back(StepExactLevel {
+                budget,
+                fronts: PackedBuffer::default(),
+                states: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        context: &StepLbSolverContext,
+        allocator: &mut FrontArenaWriter,
+        solved_states: &mut impl StateTable,
+    ) -> Result<(), SolverException> {
+        while let Some(level) = self.levels.pop_front() {
+            Self::flush_level(level, context, allocator, solved_states)?;
+        }
+        Ok(())
+    }
+
+    fn flush_level(
+        level: StepExactLevel,
+        context: &StepLbSolverContext,
+        allocator: &mut FrontArenaWriter,
+        solved_states: &mut impl StateTable,
+    ) -> Result<(), SolverException> {
+        let mut exact = Vec::new();
+        let mut relaxed = Vec::new();
+        for state in level.states {
+            let entry = solved_states.get(&state).unwrap();
+            exact.clear();
+            level
+                .fronts
+                .get(entry.to_raw().get() & TAG_OFFSET_MASK)
+                .extend_with_offset(ParetoValue::default(), &mut exact);
+            relax_front(
+                &exact,
+                context.relax.step_eps_quality,
+                context.relax.step_eps_progress,
+                context.step_quant(),
+                &mut relaxed,
+            );
+            solved_states.insert(state, store_front(&relaxed, context, allocator, state)?);
+        }
+        Ok(())
+    }
+}
+
+fn store_front(
+    values: &[ParetoValue],
+    context: &StepLbSolverContext,
+    allocator: &mut FrontArenaWriter,
     state: ReducedState,
-    context: &StepLbSolverContext<'alloc>,
+) -> Result<FrontRef, SolverException> {
+    allocator.alloc(values).ok_or_else(|| {
+        internal_error!(
+            "Solver produced empty Pareto front.",
+            context.settings,
+            state
+        )
+    })
+}
+
+/// Result of solving one state: either stored in the arena, or (if relaxing it changes it) an exact
+/// front that must be kept in the window, given as an offset into a `PackedBuffer`.
+enum NewSolution {
+    Stored(FrontRef),
+    Exact(u32),
+}
+
+/// Solves `state` (whose children must already be solved). The front is stored directly if relaxing
+/// it doesn't change anything, otherwise the exact front is appended to `exact_fronts`.
+fn solve_and_store<'a>(
+    state: ReducedState,
+    context: &StepLbSolverContext<'a>,
     pf_builder: &mut ParetoFrontBuilder,
-    get_solution: impl Fn(ReducedState) -> Option<&'alloc ParetoFront>,
-    allocator: &BumpPoolGuard<'alloc>,
-) -> Result<&'alloc ParetoFront, SolverException> {
-    let min_quality = context.iq_quality_lut[usize::from(state.effects.inner_quiet())];
+    get_solution: impl Fn(ReducedState) -> Option<PackedFront<'a>>,
+    allocator: &mut FrontArenaWriter,
+    relax_buffer: &mut Vec<ParetoValue>,
+    exact_fronts: &mut PackedBuffer,
+) -> Result<NewSolution, SolverException> {
+    let exact = construct_solution(state, context, pf_builder, get_solution)?;
+    if exact.is_empty() {
+        return Err(internal_error!(
+            "Solver produced empty Pareto front.",
+            context.settings,
+            state
+        ));
+    }
+    if relax_front(
+        exact,
+        context.relax.step_eps_quality,
+        context.relax.step_eps_progress,
+        context.step_quant(),
+        relax_buffer,
+    ) {
+        Ok(NewSolution::Exact(exact_fronts.push(exact)))
+    } else {
+        Ok(NewSolution::Stored(store_front(exact, context, allocator, state)?))
+    }
+}
+
+fn construct_solution<'a, 'b>(
+    state: ReducedState,
+    context: &StepLbSolverContext<'a>,
+    pf_builder: &'b mut ParetoFrontBuilder,
+    get_solution: impl Fn(ReducedState) -> Option<PackedFront<'a>>,
+) -> Result<&'b [ParetoValue], SolverException> {
+    let min_quality = context.iq_quality_lut[usize::from({ state.effects }.inner_quiet())];
     let cutoff = ParetoValue::new(
         context.settings.max_progress(),
         context.settings.max_quality().saturating_sub(min_quality),
@@ -349,11 +550,7 @@ fn construct_solution<'alloc>(
             {
                 let child_state = ReducedState::from_state(child_state, new_step_budget);
                 if let Some(pareto_front) = get_solution(child_state) {
-                    pf_builder.push_slice(
-                        pareto_front
-                            .iter()
-                            .map(|value| value.saturating_add(action_value)),
-                    );
+                    pf_builder.push_packed(pareto_front, action_value);
                 } else {
                     return Err(internal_error!(
                         "Required child state does not exist.",
@@ -368,45 +565,69 @@ fn construct_solution<'alloc>(
             }
         }
     }
-    allocator
-        .alloc_slice_copy(pf_builder.result_as_slice())
-        .into_ref()
-        .try_into()
-        .map_err(|_| {
-            internal_error!(
-                "Solver produced empty Pareto front.",
-                context.settings,
-                state
-            )
-        })
+    Ok(pf_builder.result_as_slice())
 }
 
 fn solve_state_sequential<'alloc>(
     seed_state: ReducedState,
     context: &StepLbSolverContext<'alloc>,
-    shared_states: &SolvedStates<'alloc>,
-    local_states: &mut SolvedStates<'alloc>,
+    shared_states: &StepLbTable,
+    local_states: &mut SolvedStates,
     pf_builder: &mut ParetoFrontBuilder,
-) -> Result<&'alloc ParetoFront, SolverException> {
+) -> Result<FrontRef, SolverException> {
     let mut unsolved_states = {
         let has_solution =
-            |state| shared_states.contains_key(&state) || local_states.contains_key(&state);
+            |state| shared_states.contains(&state) || local_states.contains_key(&state);
         discover_unsolved_states(seed_state, &context.settings, has_solution)
     };
     unsolved_states.sort_unstable_by_key(|state| state.steps_budget);
-    let allocator = context.allocator.get();
+    let mut allocator = context.allocator.writer();
+    let mut window = StepExactWindow::default();
+    let mut relax_buffer = Vec::new();
     for state in unsolved_states {
+        window.begin_budget(
+            state.steps_budget.get(),
+            context,
+            &mut allocator,
+            local_states,
+        )?;
+        let mut exact_fronts = PackedBuffer::default();
         let solution = {
+            let window = &window;
+            let local_states = &*local_states;
             let get_solution = |state| {
+                // Shared states are never tagged.
                 shared_states
                     .get(&state)
-                    .or_else(|| local_states.get(&state))
-                    .copied()
+                    .map(|front| context.allocator.get(front))
+                    .or_else(|| {
+                        local_states
+                            .get(&state)
+                            .map(|front| window.resolve(context.allocator, *front))
+                    })
             };
-            construct_solution(state, context, pf_builder, get_solution, &allocator)?
+            solve_and_store(
+                state,
+                context,
+                pf_builder,
+                get_solution,
+                &mut allocator,
+                &mut relax_buffer,
+                &mut exact_fronts,
+            )?
+        };
+        let solution = match solution {
+            NewSolution::Stored(front) => front,
+            NewSolution::Exact(offset) => {
+                let level = window.levels.back_mut().unwrap();
+                let offset = offset + level.fronts.append(exact_fronts);
+                level.states.push(state);
+                StepExactWindow::tag(level.budget, offset)
+            }
         };
         local_states.insert(state, solution);
     }
+    window.flush(context, &mut allocator, local_states)?;
     local_states.get(&seed_state).copied().ok_or_else(|| {
         internal_error!(
             "State not found in memoization table after solving.",
@@ -416,49 +637,103 @@ fn solve_state_sequential<'alloc>(
     })
 }
 
+/// Expected memory per solved state without compression (front + table entry), used to switch on
+/// compression before the StepLb tables are built (measured: 60-70 bytes on Cosmic Exploration recipes).
+const EXPECTED_BYTES_PER_STATE: usize = 64;
+
+/// Per-thread results of solving one layer in parallel.
+struct LayerChunk<'alloc> {
+    pf_builder: ParetoFrontBuilder,
+    allocator: FrontArenaWriter<'alloc>,
+    relax_buffer: Vec<ParetoValue>,
+    exact_fronts: PackedBuffer,
+    solutions: Vec<(ReducedState, NewSolution)>,
+}
+
 fn solve_state_parallel<'alloc>(
     seed_state: ReducedState,
     context: &StepLbSolverContext<'alloc>,
-    solved_states: &mut SolvedStates<'alloc>,
-) -> Result<&'alloc ParetoFront, SolverException> {
+    solved_states: &mut StepLbTable,
+) -> Result<FrontRef, SolverException> {
     let unsolved_states = {
-        let has_solution = |state| solved_states.contains_key(&state);
+        let has_solution = |state| solved_states.contains(&state);
         discover_unsolved_states_parallel(seed_state, &context.settings, has_solution)
     };
-    solved_states.reserve(unsolved_states.len());
-    let mut idx_begin = 0;
-    let mut idx_end = 0;
-    while idx_begin < unsolved_states.len() {
-        let current_step_budget = unsolved_states[idx_begin].steps_budget;
-        while idx_end < unsolved_states.len()
-            && unsolved_states[idx_end].steps_budget == current_step_budget
-        {
-            idx_end += 1;
-        }
-        let current_batch = &unsolved_states[idx_begin..idx_end];
-        let current_batch_solutions = {
-            let get_solution = |state| solved_states.get(&state).copied();
+    solved_states.reserve(unsolved_states.iter().flatten());
+    let mut allocator = context.allocator.writer();
+    let mut window = StepExactWindow::default();
+    let mut remaining_states: usize = unsolved_states.iter().map(Vec::len).sum();
+    log::debug!(
+        "StepLbSolver: solving {} states for budget {}, memory {} MiB",
+        remaining_states,
+        { seed_state.steps_budget },
+        context.allocator.memory_usage() >> 20
+    );
+    // Each layer contains all unsolved states of one steps budget.
+    // Layers are dropped as soon as they are solved to reduce peak memory usage.
+    for current_batch in unsolved_states {
+        // Switch on compression early if the remaining states would exceed the memory budget.
+        context
+            .allocator
+            .check_memory_with(remaining_states * EXPECTED_BYTES_PER_STATE);
+        remaining_states -= current_batch.len();
+        let Some(first) = current_batch.first() else {
+            continue;
+        };
+        let budget = first.steps_budget.get();
+        window.begin_budget(budget, context, &mut allocator, solved_states)?;
+        let chunks = {
+            let window = &window;
+            let solved_states = &*solved_states;
+            let get_solution = |state| {
+                solved_states
+                    .get(&state)
+                    .map(|front| window.resolve(context.allocator, front))
+            };
             current_batch
                 .par_iter()
-                .map_init(
-                    || (ParetoFrontBuilder::new(), context.allocator.get()),
-                    |(pf_builder, allocator), state| -> Result<_, SolverException> {
-                        let solution = construct_solution(
+                .try_fold(
+                    || LayerChunk {
+                        pf_builder: ParetoFrontBuilder::new(),
+                        allocator: context.allocator.writer(),
+                        relax_buffer: Vec::new(),
+                        exact_fronts: PackedBuffer::default(),
+                        solutions: Vec::new(),
+                    },
+                    |mut chunk, state| -> Result<_, SolverException> {
+                        let solution = solve_and_store(
                             *state,
                             context,
-                            pf_builder,
+                            &mut chunk.pf_builder,
                             get_solution,
-                            allocator,
+                            &mut chunk.allocator,
+                            &mut chunk.relax_buffer,
+                            &mut chunk.exact_fronts,
                         )?;
-                        Ok((*state, solution))
+                        chunk.solutions.push((*state, solution));
+                        Ok(chunk)
                     },
                 )
                 .collect::<Result<Vec<_>, SolverException>>()?
         };
-        solved_states.extend(current_batch_solutions);
-        idx_begin = idx_end;
+        drop(current_batch);
+        let level = window.levels.back_mut().unwrap();
+        for chunk in chunks {
+            let base = level.fronts.append(chunk.exact_fronts);
+            for (state, solution) in chunk.solutions {
+                let front = match solution {
+                    NewSolution::Stored(front) => front,
+                    NewSolution::Exact(offset) => {
+                        level.states.push(state);
+                        StepExactWindow::tag(budget, base + offset)
+                    }
+                };
+                solved_states.insert(state, front);
+            }
+        }
     }
-    solved_states.get(&seed_state).copied().ok_or_else(|| {
+    window.flush(context, &mut allocator, solved_states)?;
+    solved_states.get(&seed_state).ok_or_else(|| {
         internal_error!(
             "State not found in memoization table after solving.",
             context.settings,

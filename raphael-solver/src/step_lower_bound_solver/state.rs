@@ -1,8 +1,11 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 use std::num::NonZeroU8;
 
 use raphael_sim::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+// Packed to 12 bytes (instead of 16) to reduce the size of hash map entries.
+#[repr(packed(4))]
 pub struct ReducedState {
     pub steps_budget: NonZeroU8,
     pub durability: u16,
