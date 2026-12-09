@@ -1,0 +1,2 @@
+# Added by cfz-e (low-memory branch): shell scripts must keep LF line endings (they run in Linux/Docker)
+*.sh text eol=lf
