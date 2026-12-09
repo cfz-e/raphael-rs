@@ -308,6 +308,11 @@ impl SearchQueue {
         Ok(Some(Batch { score, nodes }))
     }
 
+    /// Whether `state` is dominated by a state that was already popped (see `ParetoFront::is_dominated`).
+    pub fn is_dominated(&self, state: &SimulationState) -> bool {
+        self.pareto_front.is_dominated(state)
+    }
+
     pub fn get_actions_from_node_idx(&self, mut idx: usize) -> SmallVec<[ActionCombo; 56]> {
         let mut actions = SmallVec::new();
         while idx > 0 {

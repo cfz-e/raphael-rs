@@ -416,8 +416,11 @@ impl StepExactWindow {
         allocator: &mut FrontArenaWriter,
         solved_states: &mut impl StateTable,
     ) -> Result<(), SolverException> {
+        // `budget - oldest.budget` instead of `oldest.budget + DEPTH`: budgets go up to u8::MAX
+        // (`step_lower_bound` raises the hint to 255 when max Quality is unreachable), and the sum
+        // would overflow there.
         while let Some(oldest) = self.levels.front()
-            && oldest.budget + Self::DEPTH < budget
+            && budget.saturating_sub(oldest.budget) > Self::DEPTH
         {
             let level = self.levels.pop_front().unwrap();
             Self::flush_level(level, context, allocator, solved_states)?;
@@ -740,4 +743,44 @@ fn solve_state_parallel<'alloc>(
             seed_state
         )
     })
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// Budgets go up to u8::MAX; the window must not overflow when checking which levels to flush.
+    #[test]
+    fn begin_budget_near_u8_max() {
+        let simulator_settings = Settings {
+            max_progress: 21,
+            max_quality: 130,
+            max_durability: 60,
+            max_cp: 180,
+            base_progress: 9,
+            base_quality: 38,
+            job_level: 5,
+            allowed_actions: ActionMask::regular(),
+            adversarial: false,
+            backload_progress: false,
+            stellar_steady_hand_charges: 0,
+        };
+        let settings = SolverSettings {
+            simulator_settings,
+            allow_non_max_quality_solutions: false,
+        };
+        let allocator = FrontArena::new();
+        let solver = StepLbSolver::new(settings, utils::AtomicFlag::default(), &allocator);
+        let mut writer = allocator.writer();
+        let mut table = StepLbTable::default();
+        let mut window = StepExactWindow::default();
+        // A solve call whose lowest unsolved budget is 253: `253 + DEPTH` would overflow.
+        for budget in 253..=u8::MAX {
+            window
+                .begin_budget(budget, &solver.context, &mut writer, &mut table)
+                .unwrap();
+        }
+        let budgets: Vec<u8> = window.levels.iter().map(|level| level.budget).collect();
+        assert_eq!(budgets, [253, 254, 255]);
+    }
 }

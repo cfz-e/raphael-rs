@@ -367,6 +367,12 @@ impl<'main, 'alloc> WorkerData<'main, 'alloc> {
     /// batch it was popped from (lower than `score` if the node is a deferred copy).
     /// With partial expansion, only children in the threshold's score group (or better, on the first
     /// expansion) are inserted, the others are represented by one deferred copy of the node.
+    ///
+    /// On a deferred re-expansion, a child above the threshold group was usually inserted before.
+    /// But stored QualityUb / StepLb fronts are relaxed (rounded up) after they were first used, so
+    /// a child that was deferred before can now score above the threshold group. Such a child is
+    /// inserted unless the search's Pareto front already dominates it: every child inserted
+    /// before had a higher score than this batch, so it was already popped and is in the front.
     fn process_state(
         &mut self,
         state: SimulationState,
@@ -431,7 +437,8 @@ impl<'main, 'alloc> WorkerData<'main, 'alloc> {
                     let child_group = score_group(child_score);
                     if !partial_expansion
                         || child_group == threshold_group
-                        || (!deferred && child_group > threshold_group)
+                        || (child_group > threshold_group
+                            && (!deferred || !self.search_queue.is_dominated(&state)))
                         // Intermediate solutions are never queued, record them right away.
                         || state.progress >= self.settings.max_progress()
                     {

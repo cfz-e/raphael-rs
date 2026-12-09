@@ -1,3 +1,4 @@
+// Modified by cfz-e (low-memory branch): see CFZ-E-CHANGES.md
 use std::sync::Mutex;
 
 use raphael_sim::{Effects, SimulationState};
@@ -161,6 +162,29 @@ impl ParetoFront {
             })
             .collect::<Vec<_>>();
         non_dominated_elements.into_iter().flatten()
+    }
+
+    /// Whether `state` is dominated by a value in the front. Same check as `insert` (only the leaf
+    /// of the state's CP), but read-only.
+    pub fn is_dominated(&self, state: &SimulationState) -> bool {
+        let Some(bucket) = self.buckets.get(&Key::from(state)) else {
+            return false;
+        };
+        let value = Value::from(state);
+        let root = bucket.lock().unwrap();
+        let mut node = &*root;
+        loop {
+            match node {
+                TreeNode::Intermediate(intermediate) => {
+                    node = if value.cp() < intermediate.partition_point {
+                        intermediate.lhs.as_ref()
+                    } else {
+                        intermediate.rhs.as_ref()
+                    };
+                }
+                TreeNode::Leaf(leaf) => return leaf.values.iter().any(|v| v.dominates(&value)),
+            }
+        }
     }
 
     fn insert(state: &SimulationState, mut node: &mut TreeNode) -> bool {
